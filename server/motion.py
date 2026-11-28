@@ -114,17 +114,28 @@ def _parse(i: int, wp):
     return pos, np.deg2rad(pitch), np.deg2rad(roll), wp.get("gripper"), duration
 
 
+def min_jerk(s: float) -> float:
+    """Minimum-jerk time scaling: 0 -> 1 with zero velocity and acceleration at both ends."""
+    return s * s * s * (10 - 15 * s + 6 * s * s)
+
+
 def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list,
-         max_speed: float = MAX_JOINT_SPEED) -> Trajectory:
+         max_speed: float = MAX_JOINT_SPEED, smooth: bool = False) -> Trajectory:
     """Validate and sample the full trajectory. Raises Refused on any problem.
 
     max_speed (rad/s) can be set lower than the default, e.g. for a first run on hardware.
+    smooth: ease every segment in and out (minimum jerk) instead of constant speed, so
+    the arm never starts or stops abruptly. Peak speed is 1.9x the average, so moves
+    need longer durations to pass the speed check.
     """
     if not isinstance(waypoints, list) or not 1 <= len(waypoints) <= MAX_WAYPOINTS:
         raise Refused("invalid_request", f"waypoints must be a list of 1..{MAX_WAYPOINTS} dicts")
 
-    lo = ik.lo + JOINT_MARGIN
-    hi = ik.hi - JOINT_MARGIN
+    # Stay JOINT_MARGIN inside the hard limits. If the arm already starts inside that
+    # margin (a real arm resting folded against its stops), allow it there but never
+    # further out, so a move away from the stop is still possible.
+    lo = np.minimum(ik.lo + JOINT_MARGIN, q_now)
+    hi = np.maximum(ik.hi - JOINT_MARGIN, q_now)
     pos0, pitch0, roll0 = ik.forward(q_now)
     q_prev, g_prev = q_now.copy(), gripper_now
     arm, grip = [], []
@@ -135,7 +146,7 @@ def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list,
         n = max(1, int(round(duration / CONTROL_DT)))
 
         for k in range(1, n + 1):
-            s = k / n
+            s = min_jerk(k / n) if smooth else k / n
             pos = (1 - s) * pos0 + s * pos1
             pitch = (1 - s) * pitch0 + s * pitch1
             roll = (1 - s) * roll0 + s * roll1

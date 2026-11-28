@@ -68,6 +68,7 @@ class ServerConfig:
     budget_sim_s: float = 120.0    # seconds of robot motion per episode
     budget_wall_s: float = 1800.0  # wall-clock seconds per episode (includes agent thinking)
     max_joint_speed: float = MAX_JOINT_SPEED  # rad/s, planner speed limit
+    smooth: bool = False                      # minimum-jerk segments (on for the real arm)
 
 
 class UnavailablePerception:
@@ -206,7 +207,7 @@ class RobotServer:
             if b["steps_left"] < 0 or b["sim_time_left_s"] <= 0 or b["wall_time_left_s"] <= 0:
                 raise Refused("budget_exhausted", f"episode budget used up: {b}")
             traj = plan(self.ik, self._q_arm(), self.gripper_cmd, waypoints,
-                        max_speed=self.config.max_joint_speed)
+                        max_speed=self.config.max_joint_speed, smooth=self.config.smooth)
             if len(traj.arm) * CONTROL_DT > b["sim_time_left_s"]:
                 raise Refused("budget_exhausted", f"move takes {len(traj.arm) * CONTROL_DT:.1f} s but only "
                               f"{b['sim_time_left_s']} s of motion budget is left")
@@ -371,7 +372,7 @@ def main() -> None:
                                          perception_noise=not args.no_perception_noise,
                                          feedback=args.feedback, budget_steps=args.budget_steps,
                                          budget_sim_s=args.budget_sim_s, budget_wall_s=args.budget_wall_s,
-                                         max_joint_speed=speed))
+                                         max_joint_speed=speed, smooth=args.robot == "real"))
     server = HTTPServer(("127.0.0.1", args.port), make_handler(robot))
     print(f"robot server listening on http://127.0.0.1:{args.port}", flush=True)
     try:

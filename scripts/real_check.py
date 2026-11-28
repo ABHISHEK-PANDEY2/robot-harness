@@ -8,13 +8,16 @@ If a joint turns the wrong way, flip its sign; if it is offset, fix its offset.
     python scripts/real_check.py --serial-port /dev/tty.usbmodemXXXX
     mjpython scripts/real_check.py --serial-port /dev/tty.usbmodemXXXX --viewer
 
-Offsets in one step: hold the arm in the model's zero pose (see
-renders/model_zero_pose.png, written by --render-zero) and run with --set-zero.
-Signs are not changed automatically: check them in the viewer.
+Offsets in one step: run with --set-zero, then within the countdown hold the arm
+in the model's zero pose (renders/model_zero_pose.png, written by --render-zero):
+upper arm vertical, forearm and gripper pointing straight forward, gripper jaws
+opening up/down with the fixed jaw underneath. One second of readings is
+averaged. Signs are not changed automatically: check them in the viewer.
 """
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 import mujoco
@@ -50,6 +53,7 @@ def main() -> None:
     p.add_argument("--robot-id", default="my_follower")
     p.add_argument("--viewer", action="store_true", help="mirror the arm in a MuJoCo viewer (mjpython)")
     p.add_argument("--set-zero", action="store_true", help="save offsets: the arm is held in the zero pose")
+    p.add_argument("--countdown", type=int, default=10, help="--set-zero: seconds to get into the pose")
     p.add_argument("--render-zero", action="store_true", help="only render the model zero pose and exit")
     args = p.parse_args()
 
@@ -60,10 +64,19 @@ def main() -> None:
 
     hw = RealRobot(args.serial_port, robot_id=args.robot_id, allow_motion=False, cameras={})  # torque off
     if args.set_zero:
-        raw = hw._measured_lerobot()
+        for s in range(args.countdown, 0, -1):
+            print(f"hold the zero pose... {s}", flush=True)
+            time.sleep(1)
+        samples = []
+        hw.advance(1.0, lambda t: samples.append(hw._measured_lerobot()))
+        raw = {j: float(np.mean([s[j] for s in samples])) for j in ARM_JOINTS}
         hw.map.offset_deg = {j: round(-hw.map.sign[j] * raw[j], 2) for j in ARM_JOINTS}
         hw.map.save()
-        print(f"offsets saved to {JOINT_MAP_FILE}: {hw.map.offset_deg}")
+        print(f"read {len(samples)} samples; offsets saved to {JOINT_MAP_FILE}:")
+        for j in ARM_JOINTS:
+            print(f"  {j:14s} {hw.map.offset_deg[j]:7.1f} deg")
+        hw.close()
+        return
 
     ik = IK(hw.model)
     viewer = None

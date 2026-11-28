@@ -1,0 +1,17 @@
+{
+  "sign": {
+    "shoulder_pan": 1.0,
+    "shoulder_lift": 1.0,
+    "elbow_flex": 1.0,
+    "wrist_flex": 1.0,
+    "wrist_roll": 1.0
+  },
+  "offset_deg": {
+    "shoulder_pan": 8.18,
+    "shoulder_lift": 3.69,
+    "elbow_flex": -11.74,
+    "wrist_flex": -13.58,
+    "wrist_roll": -97.54
+  },
+  "verified": true
+}
