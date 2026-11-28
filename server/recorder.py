@@ -77,8 +77,12 @@ class EpisodeRecorder:
         })
         self.num_frames += 1
 
-    def end_episode(self, success: bool) -> dict | None:
-        """Label and save the current episode. Returns its labels, or None if it had no frames."""
+    def end_episode(self, success: bool, failure_cause: str | None = None) -> dict | None:
+        """Label and save the current episode. Returns its labels, or None if it had no frames.
+
+        failure_cause: optional free-text tag for failed episodes, e.g. "sim_physics",
+        "agent_error", "interrupted". Editable later in meta/episode_labels.jsonl.
+        """
         if self.params is None or self.num_frames == 0:
             return None  # the arm never moved: nothing to save
         # The success outcome is only known now, so set it on the buffered last frame.
@@ -89,7 +93,8 @@ class EpisodeRecorder:
         self.ds.save_episode()
 
         labels = {"episode_index": episode_index, "seed": self.params.seed, "task": self.params.task,
-                  "success": bool(success), "num_frames": self.num_frames,
+                  "success": bool(success), "failure_cause": None if success else failure_cause,
+                  "num_frames": self.num_frames,
                   "scene": self.params.to_dict()}
         with open(self.root / "meta" / "episode_labels.jsonl", "a") as f:
             f.write(json.dumps(labels) + "\n")

@@ -14,7 +14,7 @@ Agent endpoints (all POST, JSON in / JSON out):
 
 Evaluation endpoints (privileged sim state; NOT in harness.py):
     /eval/check_success   is the cube in the box?
-    /eval/end_episode     label the current episode with check_success and save it
+    /eval/end_episode     {"failure_cause": str?} label the episode with check_success and save it
 
 Recording: while the arm moves, frames are captured at 30 Hz into a LeRobot
 dataset (server/recorder.py). An episode is saved, success or failure, when the
@@ -132,10 +132,10 @@ class RobotServer:
         self.viewer.cam.elevation = -30
         self.viewer.sync()
 
-    def _end_episode(self) -> dict | None:
+    def _end_episode(self, failure_cause: str | None = None) -> dict | None:
         """Label the current episode with the privileged success check and save it."""
         success = self.check_success(log=False)["success"]
-        labels = self.recorder.end_episode(success) if self.recorder is not None else None
+        labels = self.recorder.end_episode(success, failure_cause) if self.recorder is not None else None
         self.logger.log_call("eval/end_episode", {}, True,
                              {"success": success, "saved_to_dataset": labels is not None,
                               "episode_index": labels["episode_index"] if labels else None})
@@ -209,9 +209,9 @@ class RobotServer:
             self.logger.log_call("eval/check_success", {}, True, result)
         return result
 
-    def end_episode(self) -> dict:
+    def end_episode(self, failure_cause: str | None = None) -> dict:
         """EVAL ONLY: label + save now. Further moves start a fresh unlabelled episode."""
-        labels = self._end_episode()
+        labels = self._end_episode(failure_cause)
         if self.recorder is not None:
             self.recorder.start_episode(self.scene.params)
         return {"labels": labels}
@@ -231,7 +231,7 @@ def make_handler(robot: RobotServer):
         "/move": lambda body: robot.move(body.get("waypoints")),
         "/reset": lambda body: robot.reset(int(body.get("seed", 0))),
         "/eval/check_success": lambda body: robot.check_success(),
-        "/eval/end_episode": lambda body: robot.end_episode(),
+        "/eval/end_episode": lambda body: robot.end_episode(body.get("failure_cause")),
     }
 
     class Handler(BaseHTTPRequestHandler):

@@ -1,9 +1,10 @@
 """MuJoCo scene: SO-101 arm on a table with a cube, an open box and two cameras.
 
-The robot model comes unmodified from TheRobotStudio's SO-ARM100 repo
-(third_party/SO-ARM100/Simulation/SO101). Everything else (table, objects,
-cameras, lights) is added programmatically with MjSpec, so the upstream file
-never needs editing.
+The robot model is MuJoCo Menagerie's `robotstudio_so101`, vendored unmodified in
+third_party/menagerie_robotstudio_so101. It is derived from TheRobotStudio's
+SO-101 MJCF and adds primitive collision geometry and tuned contacts for the
+gripper. Everything else (table, objects, cameras, lights) is added with MjSpec,
+so the vendored file never needs editing.
 
 Every reset(seed) draws a fresh SceneParams (object sizes, positions, colours,
 lighting, small camera offsets) and recompiles the model, so recorded data is
@@ -26,22 +27,22 @@ import mujoco
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-ROBOT_XML = ROOT / "third_party/SO-ARM100/Simulation/SO101/so101_new_calib_camera.xml"
+ROBOT_XML = ROOT / "third_party/menagerie_robotstudio_so101/so101.xml"
 
 ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 GRIPPER_JOINT = "gripper"
-TCP_SITE = "gripperframe"  # tool centre point defined by the upstream model
+TCP_SITE = "gripperframe"  # tool centre point defined by the robot model
 
 IMAGE_W, IMAGE_H = 640, 480
 CAMERAS = ["top", "wrist"]
 
 BOX_WALL = 0.005                  # 5 mm walls
 
-# Contact settings for the finger pads and the cube: stiffer than MuJoCo's
-# defaults so a 20 g cube is not penetrated when squeezed (see _fix_finger_collisions).
+# Cube contact settings: stiffer than MuJoCo's defaults so it isn't penetrated
+# when resting or pushed. (Gripper contacts use Menagerie's own tuned values,
+# which win because its gripper geoms have priority=1.)
 GRASP_SOLREF = [0.004, 1.0]       # time constant = 2 x timestep, critically damped
 GRASP_SOLIMP = [0.95, 0.99, 0.001, 0.5, 2.0]
-GRIPPER_TORQUE = 1.0              # N*m limit on the gripper servo (upstream: 3.35)
 
 # Joint configuration the arm returns to on reset (radians): TCP held ~19 cm
 # above the table, pointing down-forward, clear of the objects.
@@ -63,7 +64,9 @@ COLORS = {
 
 # Nominal camera poses; reset() adds small offsets to mimic re-mounting a real camera.
 TOP_CAM_POS = np.array([0.18, 0.0, 0.70])
-WRIST_CAM_POS = np.array([0.0, 0.0, 0.028])  # just in front of the modelled lens
+# Wrist camera pose in the `gripper` link frame (measured from the previous model).
+WRIST_CAM_POS = np.array([0.0025, 0.06157, -0.01877])
+WRIST_CAM_QUAT = [0.97616, -0.21706, 0.0, 0.0]
 
 
 @dataclass
@@ -171,35 +174,14 @@ def _add_box(world: mujoco.MjsBody, p: SceneParams) -> None:
         body.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, size=size, pos=pos, rgba=rgba)
 
 
-def _fix_finger_collisions(spec: mujoco.MjSpec) -> None:
-    """Replace the jaws' mesh collisions with box pads that match the real finger faces.
+def _replace_wrist_camera_mount(spec: mujoco.MjSpec) -> None:
+    """Remove Menagerie's camera mount; our wrist camera sits where it was before.
 
-    MuJoCo collides meshes as convex hulls. The fixed finger is part of one big
-    non-convex part (wrist_roll_follower), so its hull has a slanted face where
-    the real finger is flat. Squeezing a cube between slanted faces pushes it
-    down into the table and squirts it out sideways. Fitted boxes fix that.
-    Pad sizes were measured from the finger mesh vertices.
+    Menagerie ships a different camera mount (mesh, PCB, lens, wrist_cam). We keep
+    the camera pose we used on TheRobotStudio's camera-module model instead, so
+    the wrist images stay comparable with earlier episodes.
     """
-    pad = dict(type=mujoco.mjtGeom.mjGEOM_BOX, group=3, rgba=[0, 1, 0, 0.3],
-               friction=[1.5, 0.01, 0.001], condim=4, solref=GRASP_SOLREF, solimp=GRASP_SOLIMP,
-               priority=1)  # pad contact parameters win over the touching object's
-    for body_name, mesh_name in [("gripper", "wrist_roll_follower_so101_v1"),
-                                 ("moving_jaw_so101_v1", "moving_jaw_so101_v1")]:
-        for geom in spec.body(body_name).geoms:
-            if geom.meshname == mesh_name and geom.group == 3:
-                geom.contype, geom.conaffinity = 0, 0  # keep for looks, stop colliding
-
-    # Fixed finger, in the gripper link frame: tip at z=-0.104, inner face at x~-0.0085.
-    spec.body("gripper").add_geom(name="fixed_finger_pad", size=[0.004, 0.0075, 0.0295],
-                                  pos=[-0.0125, 0.0, -0.0745], **pad)
-    # Squeezing a light cube with the full servo torque (~50 N at the fingertip)
-    # lets soft contacts penetrate so far that the jaws close "through" it.
-    # A gentler force limit (~15 N grip) plus stiff pad contacts keeps it solid.
-    spec.actuator("gripper").forcerange = [-GRIPPER_TORQUE, GRIPPER_TORQUE]
-
-    # Moving finger, in the jaw frame: the finger runs along -y; it closes along x.
-    spec.body("moving_jaw_so101_v1").add_geom(name="moving_finger_pad", size=[0.0073, 0.0285, 0.007],
-                                              pos=[-0.001, -0.0535, 0.019], **pad)
+    spec.delete(spec.body("camera_mount"))
 
 
 def _add_cameras(spec: mujoco.MjSpec, p: SceneParams) -> None:
@@ -211,23 +193,21 @@ def _add_cameras(spec: mujoco.MjSpec, p: SceneParams) -> None:
     spec.worldbody.add_camera(name="top", pos=(TOP_CAM_POS + p.top_cam_offset).tolist(),
                               quat=_tilt_quat(top_base, p.top_cam_tilt), fovy=50)
 
-    # Wrist camera on the upstream camera-module body. The lens points along the
-    # module's +z; rotating 180 deg about x makes the camera look along it with
-    # image-up pointing away from the jaws.
-    spec.body("wrist_camera").add_camera(
+    # Wrist camera on the gripper link, at exactly the pose it had on the
+    # TheRobotStudio camera-module model (that link's frame is identical in both
+    # models). It looks along the jaws with image-up pointing away from them.
+    spec.body("gripper").add_camera(
         name="wrist", pos=(WRIST_CAM_POS + p.wrist_cam_offset).tolist(),
-        quat=_tilt_quat([0, 1, 0, 0], p.wrist_cam_tilt), fovy=75)
+        quat=_tilt_quat(WRIST_CAM_QUAT, p.wrist_cam_tilt), fovy=75)
 
 
 def build_model(p: SceneParams) -> mujoco.MjModel:
     """Compile the full scene for one set of parameters."""
     spec = mujoco.MjSpec.from_file(str(ROBOT_XML))
+    # Menagerie sets implicitfast, elliptic friction cones and impratio=10 (so a
+    # held cube doesn't creep out of the grip). We only shorten the timestep from
+    # 5 ms to 2 ms for finer 30 Hz recording and control.
     spec.option.timestep = 0.002
-    # Elliptic friction cones with a high impedance ratio make friction nearly
-    # "hard", so a held cube doesn't creep out of the grip (the setting used by
-    # MuJoCo Menagerie's SO-100/SO-101 models).
-    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-    spec.option.impratio = 10
     spec.visual.global_.offwidth = IMAGE_W
     spec.visual.global_.offheight = IMAGE_H
     # Soft headlight so every camera stays readable without washing out.
@@ -241,7 +221,7 @@ def build_model(p: SceneParams) -> mujoco.MjModel:
                     specular=[0.1, 0.1, 0.1], castshadow=True)
     world.add_light(name="fill", pos=[-0.5, -0.4, 1.2], dir=[0.4, 0.3, -1],
                     diffuse=[0.2, 0.2, 0.2], specular=[0, 0, 0], castshadow=False)
-    _fix_finger_collisions(spec)
+    _replace_wrist_camera_mount(spec)
     _add_table(world)
     _add_cube(world, p)
     _add_box(world, p)

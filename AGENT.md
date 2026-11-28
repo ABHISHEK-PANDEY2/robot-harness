@@ -60,19 +60,21 @@ limits and joint speed (max 2 rad/s).
 - Workspace bounds: x [-0.05, 0.45], y [-0.35, 0.35], z [0.005, 0.40].
 
 ## The gripper (read this before grasping)
-- **The TCP is the tip of the fixed finger**, not the centre between the fingers.
-  The fingertips reach about 5 mm below the TCP.
+- **The TCP is about 20 mm in front of the fixed fingertip**, roughly where the centre
+  of a 3–4 cm object ends up between the fingers. The fingertips are level with the TCP.
 - The **moving finger** swings toward the fixed one. Fully open, its tip is about
-  85 mm away and raised. Closed on nothing, the gap is about 8 mm.
-- Pointing straight down at roll 0, the moving finger is on the side **away from the
-  base** (along the tool's heading). Positive roll rotates it counter-clockwise
-  seen from above: roll +90 puts it 90° left of the heading.
-- So when the gripper closes on an object of width w, the object's centre ends up
-  about w/2 from the TCP, toward the moving finger. Plan the TCP position for that.
+  100 mm away and raised. Closed on nothing, the gap is about 3 mm.
+- Pointing straight down at roll 0, the fixed finger is on the side **toward the base**
+  and the moving finger on the side **away from the base** (along the tool's heading).
+  Positive roll rotates them counter-clockwise seen from above: roll +90 puts the
+  moving finger 90° left of the heading.
+- So for a grasp, put the TCP at the object's centre. Closing pushes the object a few
+  mm toward the fixed finger.
 - `gripper.opening` (measured) vs `gripper.commanded`: if you commanded closed and the
-  opening stays well above about 0.0–0.05, something is between the fingers. Holding a
-  3 cm cube reads about 0.2. **Check it after the lift and again after the carry,
-  before you release.** A reading of 0.0 means the object is gone, so stop and look.
+  opening stays well above 0.0, something is between the fingers (holding a 2.5–3.5 cm
+  cube reads about 0.17–0.24; closed on nothing reads about 0.0). **Check it after the
+  lift and again after the carry, before you release.** An opening near its closed-on-
+  nothing value means the object is gone, so stop and look.
 - Carry height: pointing straight down, z ≈ 0.065 is about the highest you can go.
   That still clears a 4 cm box rim with a 3 cm cube.
 
