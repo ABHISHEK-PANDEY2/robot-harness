@@ -53,11 +53,15 @@ class EpisodeRecorder:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
         self.root = Path(root)
+        # We only encode here (PyAV). Naming the decoder stops LeRobot from probing
+        # torchcodec, which loads a second, system ffmpeg next to PyAV's bundled one
+        # (macOS warns "Class AVFFrameReceiver is implemented in both ...").
+        kw = {"root": self.root, "video_backend": "pyav"}
         if (self.root / "meta" / "info.json").exists():
-            self.ds = LeRobotDataset.resume(REPO_ID, root=self.root)
+            self.ds = LeRobotDataset.resume(REPO_ID, **kw)
         else:
-            self.ds = LeRobotDataset.create(REPO_ID, fps=FPS, features=FEATURES, root=self.root,
-                                            robot_type="so101_follower", use_videos=True)
+            self.ds = LeRobotDataset.create(REPO_ID, fps=FPS, features=FEATURES, robot_type="so101_follower",
+                                            use_videos=True, **kw)
         self.params: SceneParams | None = None
         self.num_frames = 0
 
