@@ -60,7 +60,7 @@ class Refused(Exception):
 
 
 REFUSAL_CODES = {"invalid_request", "workspace", "unreachable", "joint_limit", "too_fast",
-                 "budget_exhausted"}
+                 "budget_exhausted", "motion_disabled"}
 
 
 @dataclass
@@ -114,8 +114,12 @@ def _parse(i: int, wp):
     return pos, np.deg2rad(pitch), np.deg2rad(roll), wp.get("gripper"), duration
 
 
-def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list) -> Trajectory:
-    """Validate and sample the full trajectory. Raises Refused on any problem."""
+def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list,
+         max_speed: float = MAX_JOINT_SPEED) -> Trajectory:
+    """Validate and sample the full trajectory. Raises Refused on any problem.
+
+    max_speed (rad/s) can be set lower than the default, e.g. for a first run on hardware.
+    """
     if not isinstance(waypoints, list) or not 1 <= len(waypoints) <= MAX_WAYPOINTS:
         raise Refused("invalid_request", f"waypoints must be a list of 1..{MAX_WAYPOINTS} dicts")
 
@@ -158,14 +162,14 @@ def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list) -> Traj
                               limit=[round(float(np.rad2deg(lo[j])), 1), round(float(np.rad2deg(hi[j])), 1)])
 
             speed = np.abs(q - q_prev) / CONTROL_DT
-            if speed.max() > MAX_JOINT_SPEED:
+            if speed.max() > max_speed:
                 j = int(speed.argmax())
-                need = duration * speed.max() / MAX_JOINT_SPEED
+                need = duration * speed.max() / max_speed
                 raise Refused("too_fast", f"too fast at {at}: {ARM_JOINTS[j]} would move at {speed.max():.1f} rad/s "
-                              f"(limit {MAX_JOINT_SPEED}). Use duration >= {need:.1f} s for waypoint {i}, "
+                              f"(limit {max_speed}). Use duration >= {need:.1f} s for waypoint {i}, "
                               f"or add an intermediate waypoint.",
                               waypoint=i, fraction=round(s, 2), joint=ARM_JOINTS[j],
-                              value=round(float(speed.max()), 2), limit=MAX_JOINT_SPEED,
+                              value=round(float(speed.max()), 2), limit=max_speed,
                               min_duration_s=round(float(need), 1))
 
             arm.append(q)

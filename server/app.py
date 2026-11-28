@@ -1,11 +1,15 @@
-"""Robot server: the ONLY process that commands the (simulated) arm.
+"""Robot server: the ONLY process that commands the arm (simulated or real).
 
-It owns the physics and keeps running between agent scripts, so the arm stays
-where it was left. Agents talk to it through harness.py over local HTTP/JSON.
+It owns the robot (server/robot.py) and keeps running between agent scripts, so
+the arm stays where it was left. Agents talk to it through harness.py over
+local HTTP/JSON, and cannot tell which robot is behind it.
 
     python -m server.app [--port 8765] [--no-record] [--no-perception-noise]
                          [--feedback images|text] [--budget-steps 60] [--budget-sim-s 120]
     mjpython -m server.app --viewer      # also show a live MuJoCo viewer (macOS needs mjpython)
+
+    # real SO-101 (read-only until --allow-motion; slower speed limit by default)
+    python -m server.app --robot real --serial-port /dev/tty.usbmodemXXXX [--allow-motion]
 
 Agent endpoints (all POST, JSON in / JSON out):
     /observe     camera images (saved PNG paths), joints, TCP pose, gripper, sim time
@@ -14,8 +18,9 @@ Agent endpoints (all POST, JSON in / JSON out):
     /reset       {"seed": int} -> ends the current episode, starts a new randomised one
 
 Evaluation endpoints (privileged sim state; NOT in harness.py):
-    /eval/check_success   is the cube in the box?
-    /eval/end_episode     {"failure_cause": str?} label the episode with check_success and save it
+    /eval/check_success   is the cube in the box? (sim only; the real arm has no ground truth)
+    /eval/end_episode     {"failure_cause": str?, "success": bool?} label the episode and save it;
+                          success defaults to check_success, and must be given by hand on the real arm
 
 Recording: while the arm moves, frames are captured at 30 Hz into a LeRobot
 dataset (server/recorder.py). An episode is saved, success or failure, when the
@@ -32,20 +37,20 @@ import json
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import mujoco
-import numpy as np
-
 from dataclasses import dataclass
+
+import numpy as np
 
 from server.ik import IK
 from server.logger import RunLogger
-from server.motion import CONTROL_DT, Refused, gripper_fraction, plan
+from server.motion import CONTROL_DT, MAX_JOINT_SPEED, Refused, gripper_fraction, plan
 from server.perception import NoisyPerception, SimSegmentationPerception
-from server.recorder import FPS, EpisodeRecorder, to_lerobot_units
-from server.scene import ARM_JOINTS, CAMERAS, GRIPPER_JOINT, ROOT, Scene
+from server.recorder import FPS, EpisodeRecorder
+from server.robot import RealRobot, Robot, SimRobot
+from server.scene import ARM_JOINTS, ROOT
 
-SETTLE_TIME = 0.3  # s of physics after each move so the scene comes to rest
-VIEWER_SYNC_DT = 1 / 60  # s of sim time between viewer refreshes
+SETTLE_TIME = 0.3  # s after each move so the arm and scene come to rest
+REAL_MAX_JOINT_SPEED = 0.6  # rad/s: default on hardware until the setup is trusted
 
 # Outcome detection uses only signals a real SO-101 also has: servo positions.
 CLOSED_CMD = 0.1          # gripper command (fraction open) below this counts as "close"
@@ -62,31 +67,41 @@ class ServerConfig:
     budget_steps: int = 60         # agent API calls per episode
     budget_sim_s: float = 120.0    # seconds of robot motion per episode
     budget_wall_s: float = 1800.0  # wall-clock seconds per episode (includes agent thinking)
+    max_joint_speed: float = MAX_JOINT_SPEED  # rad/s, planner speed limit
+
+
+class UnavailablePerception:
+    """Placeholder until the real top camera is calibrated to the robot frame."""
+
+    def detect(self) -> list[dict]:
+        raise RuntimeError("objects() is not available on the real arm yet: the top camera has not been "
+                           "calibrated to the robot frame. Use the camera images from observe().")
 
 
 class RobotServer:
-    def __init__(self, config: ServerConfig = ServerConfig()):
+    def __init__(self, robot: Robot, config: ServerConfig = ServerConfig()):
         self.config = config
-        self.use_viewer = config.viewer
-        self.viewer = None
-        self.scene = Scene(seed=0)
-        base = SimSegmentationPerception(self.scene)
-        self.perception = NoisyPerception(base) if config.perception_noise else base
+        self.robot = robot
+        is_sim = isinstance(robot, SimRobot)
+        if is_sim:
+            base = SimSegmentationPerception(robot.scene)
+            self.perception = NoisyPerception(base) if config.perception_noise else base
+        else:
+            self.perception = UnavailablePerception()
         self.logger = RunLogger(ROOT / "runs")
-        self.recorder = (EpisodeRecorder(ROOT / "datasets" / "so101_sim_cube_in_box")
-                         if config.record else None)
+        dataset = "so101_sim_cube_in_box" if is_sim else "so101_real_cube_in_box"
+        self.recorder = EpisodeRecorder(ROOT / "datasets" / dataset) if config.record else None
         self.reset(seed=0)
 
     # ---------------------------------------------------------------- helpers
     def _q_arm(self) -> np.ndarray:
-        return np.array([self.scene.data.joint(j).qpos[0] for j in ARM_JOINTS])
+        return self.robot.q_arm()
 
     def _state(self) -> dict:
         """Proprioception only: things a real robot also knows about itself."""
-        d = self.scene.data
         q = self._q_arm()
         pos, pitch, roll = self.ik.forward(q)
-        grip = d.joint(GRIPPER_JOINT).qpos[0]
+        grip = self.robot.gripper_angle()
         return {
             "joints_deg": {j: round(float(np.rad2deg(v)), 2) for j, v in zip(ARM_JOINTS, q)},
             "tcp": {"pos": [round(float(v), 4) for v in pos],
@@ -94,69 +109,27 @@ class RobotServer:
                     "roll": round(float(np.rad2deg(roll)), 1)},
             "gripper": {"opening": round(gripper_fraction(grip), 3),           # measured, 0..1
                         "commanded": round(gripper_fraction(self.gripper_cmd), 3)},
-            "sim_time": round(float(d.time), 3),
+            "sim_time": round(self.robot.time, 3),  # robot clock: sim time, or s since connect (real)
         }
 
     def _frames(self) -> dict[str, str]:
-        return self.logger.save_frames({cam: self.scene.render(cam) for cam in CAMERAS})
+        return self.logger.save_frames(self.robot.images())
 
     def _record_frame(self) -> None:
         """One dataset frame: both cameras, measured joints (state), commanded joints (action)."""
-        m, d = self.scene.model, self.scene.data
-        grip_range = tuple(m.joint(GRIPPER_JOINT).range)
-        state = to_lerobot_units(self._q_arm(), d.joint(GRIPPER_JOINT).qpos[0], grip_range)
-        ctrl = np.array([d.actuator(j).ctrl[0] for j in ARM_JOINTS])
-        action = to_lerobot_units(ctrl, d.actuator(GRIPPER_JOINT).ctrl[0], grip_range)
-        self.recorder.add_frame({cam: self.scene.render(cam) for cam in CAMERAS}, state, action)
+        self.recorder.add_frame(self.robot.images(), self.robot.lerobot_state(), self.robot.lerobot_action())
 
-    def _step_physics(self, seconds: float) -> None:
-        """Advance physics; while recording, capture a frame every 1/FPS s of sim time.
+    def _on_tick(self, t: float) -> None:
+        """Called by the robot every control tick: capture a dataset frame every 1/FPS s."""
+        if self.recorder is not None and t >= self.next_frame_time - 1e-9:
+            self._record_frame()
+            self.next_frame_time += 1.0 / FPS
 
-        With the live viewer on, the motion is also paced to real time so a human can watch.
-        """
-        m, d = self.scene.model, self.scene.data
-        viewer = self.viewer if self.viewer is not None and self.viewer.is_running() else None
-        wall0, sim0, next_sync = time.perf_counter(), d.time, d.time
-        for _ in range(int(round(seconds / m.opt.timestep))):
-            if self.recorder is not None and d.time >= self.next_frame_time - 1e-9:
-                self._record_frame()
-                self.next_frame_time += 1.0 / FPS
-            mujoco.mj_step(m, d)
-            if viewer is not None and d.time >= next_sync:
-                viewer.sync()
-                next_sync += VIEWER_SYNC_DT
-                ahead = (d.time - sim0) - (time.perf_counter() - wall0)
-                if ahead > 0:
-                    time.sleep(ahead)
-
-    def _open_viewer(self) -> None:
-        """(Re)open the live viewer on the current model; it is rebuilt on every reset."""
-        if not self.use_viewer:
-            return
-        import mujoco.viewer
-        if self.viewer is not None:
-            self.viewer.close()  # asynchronous: wait until the old window is really gone
-            deadline = time.perf_counter() + 5.0
-            while self.viewer.is_running() and time.perf_counter() < deadline:
-                time.sleep(0.05)
-        for attempt in range(20):
-            try:
-                self.viewer = mujoco.viewer.launch_passive(self.scene.model, self.scene.data)
-                break
-            except RuntimeError:  # "another MuJoCo viewer is already open": still closing
-                if attempt == 19:
-                    raise
-                time.sleep(0.1)
-        # A three-quarter view of the workspace from the front-left.
-        self.viewer.cam.lookat[:] = [0.15, -0.02, 0.05]
-        self.viewer.cam.distance = 0.75
-        self.viewer.cam.azimuth = 200
-        self.viewer.cam.elevation = -30
-        self.viewer.sync()
-
-    def _end_episode(self, failure_cause: str | None = None) -> dict | None:
-        """Label the current episode with the privileged success check and save it."""
-        success = self.check_success(log=False)["success"]
+    def _end_episode(self, failure_cause: str | None = None, success: bool | None = None) -> dict | None:
+        """Label the current episode and save it. Success comes from the privileged
+        check in sim; on the real arm it must be given by hand (unlabelled = failure)."""
+        if success is None:
+            success = bool(self.check_success(log=False)["success"])
         labels = self.recorder.end_episode(success, failure_cause) if self.recorder is not None else None
         self.logger.log_call("eval/end_episode", {}, True,
                              {"success": success, "saved_to_dataset": labels is not None,
@@ -167,7 +140,7 @@ class RobotServer:
         """What is left of this episode's budget. Included in every agent response."""
         c = self.config
         return {"steps_left": c.budget_steps - self.steps_used,
-                "sim_time_left_s": round(c.budget_sim_s - (self.scene.data.time - self.sim_time0), 1),
+                "sim_time_left_s": round(c.budget_sim_s - (self.robot.time - self.sim_time0), 1),
                 "wall_time_left_s": round(c.budget_wall_s - (time.perf_counter() - self.wall_time0), 1)}
 
     def _count_step(self) -> None:
@@ -216,10 +189,14 @@ class RobotServer:
     def move(self, waypoints) -> dict:
         self._count_step()
         try:
+            if not getattr(self.robot, "allow_motion", True):
+                raise Refused("motion_disabled", "the real arm is in read-only mode (torque off); "
+                              "the operator must restart the server with --allow-motion")
             b = self._budget()
             if b["steps_left"] < 0 or b["sim_time_left_s"] <= 0 or b["wall_time_left_s"] <= 0:
                 raise Refused("budget_exhausted", f"episode budget used up: {b}")
-            traj = plan(self.ik, self._q_arm(), self.gripper_cmd, waypoints)
+            traj = plan(self.ik, self._q_arm(), self.gripper_cmd, waypoints,
+                        max_speed=self.config.max_joint_speed)
             if len(traj.arm) * CONTROL_DT > b["sim_time_left_s"]:
                 raise Refused("budget_exhausted", f"move takes {len(traj.arm) * CONTROL_DT:.1f} s but only "
                               f"{b['sim_time_left_s']} s of motion budget is left")
@@ -231,23 +208,19 @@ class RobotServer:
 
         text_mode = self.config.feedback == "text"
         objects_before = self.perception.detect() if text_mode else []
-        d = self.scene.data
-        opening0 = gripper_fraction(d.joint(GRIPPER_JOINT).qpos[0])
+        opening0 = gripper_fraction(self.robot.gripper_angle())
         holding0 = gripper_fraction(self.gripper_cmd) < CLOSED_CMD and opening0 >= EMPTY_OPENING
         closing = gripper_fraction(self.gripper_cmd) >= CLOSED_CMD
 
-        d = self.scene.data
         for q, g in zip(traj.arm, traj.gripper):
-            for j, v in zip(ARM_JOINTS, q):
-                d.actuator(j).ctrl[0] = v
-            d.actuator(GRIPPER_JOINT).ctrl[0] = g
-            self._step_physics(CONTROL_DT)
+            self.robot.command(q, g)
+            self.robot.advance(CONTROL_DT, self._on_tick)
         self.gripper_cmd = float(traj.gripper[-1])
-        self._step_physics(SETTLE_TIME)
+        self.robot.advance(SETTLE_TIME, self._on_tick)
 
         # Outcome events, from servo positions only (available on the real arm too).
         tracking_err = float(np.rad2deg(np.abs(self._q_arm() - traj.arm[-1]).max()))
-        opening1 = gripper_fraction(d.joint(GRIPPER_JOINT).qpos[0])
+        opening1 = gripper_fraction(self.robot.gripper_angle())
         closed_now = gripper_fraction(self.gripper_cmd) < CLOSED_CMD
         events = []
         if tracking_err > BLOCKED_DEG:
@@ -273,16 +246,15 @@ class RobotServer:
     def reset(self, seed: int = 0) -> dict:
         if self.logger.dir is not None:
             self._end_episode()  # close out the previous episode (kept even if it failed)
-        params = self.scene.reset(seed)
-        self.ik = IK(self.scene.model)  # the model was rebuilt
-        # One 30 Hz sim-time schedule per episode. Sim time only advances inside
-        # move(), so pauses between moves never show up as gaps or short frames.
-        self.next_frame_time = self.scene.data.time
-        self._open_viewer()
-        self.gripper_cmd = float(self.scene.data.actuator(GRIPPER_JOINT).ctrl[0])
+        params = self.robot.reset(seed)
+        self.ik = IK(self.robot.model)  # the sim model is rebuilt on every reset
+        # One 30 Hz schedule per episode on the robot clock. In sim, time only advances
+        # inside move(), so pauses between moves never show up as gaps or short frames.
+        self.next_frame_time = self.robot.time
+        self.gripper_cmd = self.robot.commanded_gripper()
         if isinstance(self.perception, NoisyPerception):
             self.perception.reseed(seed)
-        self.steps_used, self.sim_time0, self.wall_time0 = 0, self.scene.data.time, time.perf_counter()
+        self.steps_used, self.sim_time0, self.wall_time0 = 0, self.robot.time, time.perf_counter()
         run_dir = self.logger.new_episode({**params.to_dict(), "config": vars(self.config)})
         if self.recorder is not None:
             self.recorder.start_episode(params)
@@ -293,30 +265,27 @@ class RobotServer:
         return result
 
     def check_success(self, log: bool = True) -> dict:
-        """Privileged: reads the true cube pose from the simulator. EVAL ONLY."""
-        m, d, p = self.scene.model, self.scene.data, self.scene.params
-        cube = d.body("cube").xpos
-        box = m.body("box").pos
-        inside_xy = bool(np.all(np.abs(cube[:2] - box[:2]) < p.box_inner_half))
-        below_rim = bool(cube[2] < p.box_height)
-        result = {"success": inside_xy and below_rim, "inside_xy": inside_xy, "below_rim": below_rim}
+        """Privileged ground truth (sim only). EVAL ONLY."""
+        result = self.robot.check_success()
         if log:
             self.logger.log_call("eval/check_success", {}, True, result)
         return result
 
-    def end_episode(self, failure_cause: str | None = None) -> dict:
+    def end_episode(self, failure_cause: str | None = None, success: bool | None = None) -> dict:
         """EVAL ONLY: label + save now. Further moves start a fresh unlabelled episode."""
-        labels = self._end_episode(failure_cause)
+        episode = self.recorder.params if self.recorder is not None else None
+        labels = self._end_episode(failure_cause, success)
         if self.recorder is not None:
-            self.recorder.start_episode(self.scene.params)
+            self.recorder.start_episode(episode)
         return {"labels": labels}
 
     def shutdown(self) -> None:
-        if self.viewer is not None:
-            self.viewer.close()
-        self._end_episode()
-        if self.recorder is not None:
-            self.recorder.close()
+        try:
+            self._end_episode()
+            if self.recorder is not None:
+                self.recorder.close()
+        finally:
+            self.robot.close()  # real arm: torque off
 
 
 def make_handler(robot: RobotServer):
@@ -326,7 +295,7 @@ def make_handler(robot: RobotServer):
         "/move": lambda body: robot.move(body.get("waypoints")),
         "/reset": lambda body: robot.reset(int(body.get("seed", 0))),
         "/eval/check_success": lambda body: robot.check_success(),
-        "/eval/end_episode": lambda body: robot.end_episode(body.get("failure_cause")),
+        "/eval/end_episode": lambda body: robot.end_episode(body.get("failure_cause"), body.get("success")),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -366,11 +335,30 @@ def main() -> None:
     parser.add_argument("--budget-steps", type=int, default=ServerConfig.budget_steps)
     parser.add_argument("--budget-sim-s", type=float, default=ServerConfig.budget_sim_s)
     parser.add_argument("--budget-wall-s", type=float, default=ServerConfig.budget_wall_s)
+    parser.add_argument("--robot", choices=["sim", "real"], default="sim")
+    parser.add_argument("--serial-port", help="real arm: e.g. /dev/tty.usbmodem58760431541")
+    parser.add_argument("--robot-id", default="my_follower", help="real arm: LeRobot calibration id")
+    parser.add_argument("--task", default="put the cube in the box", help="real arm: task text")
+    parser.add_argument("--allow-motion", action="store_true", help="real arm: enable torque and motion")
+    parser.add_argument("--max-joint-speed", type=float, default=None,
+                        help=f"rad/s (default {MAX_JOINT_SPEED} sim, {REAL_MAX_JOINT_SPEED} real)")
     args = parser.parse_args()
-    robot = RobotServer(ServerConfig(record=not args.no_record, viewer=args.viewer,
-                                     perception_noise=not args.no_perception_noise,
-                                     feedback=args.feedback, budget_steps=args.budget_steps,
-                                     budget_sim_s=args.budget_sim_s, budget_wall_s=args.budget_wall_s))
+
+    if args.robot == "real":
+        if not args.serial_port:
+            parser.error("--robot real needs --serial-port (see `lerobot-find-port`)")
+        hw = RealRobot(args.serial_port, robot_id=args.robot_id, task=args.task, allow_motion=args.allow_motion)
+        if not hw.map.verified:
+            print("WARNING: config/real_joint_map.json is not verified; check it with scripts/real_check.py",
+                  flush=True)
+    else:
+        hw = SimRobot(viewer=args.viewer)
+    speed = args.max_joint_speed or (REAL_MAX_JOINT_SPEED if args.robot == "real" else MAX_JOINT_SPEED)
+    robot = RobotServer(hw, ServerConfig(record=not args.no_record, viewer=args.viewer,
+                                         perception_noise=not args.no_perception_noise,
+                                         feedback=args.feedback, budget_steps=args.budget_steps,
+                                         budget_sim_s=args.budget_sim_s, budget_wall_s=args.budget_wall_s,
+                                         max_joint_speed=speed))
     server = HTTPServer(("127.0.0.1", args.port), make_handler(robot))
     print(f"robot server listening on http://127.0.0.1:{args.port}", flush=True)
     try:

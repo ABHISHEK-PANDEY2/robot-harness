@@ -54,7 +54,8 @@ limits and joint speed (max 2 rad/s).
 
 ### Refusals (`MoveRefused`; nothing moved)
 `e.code` is one of `invalid_request`, `workspace`, `unreachable`, `joint_limit`,
-`too_fast`, `budget_exhausted`. `e.details` has the waypoint index and numbers
+`too_fast`, `budget_exhausted`, `motion_disabled` (real arm in read-only mode: stop and
+tell the operator). `e.details` has the waypoint index and numbers
 (e.g. `min_duration_s` for `too_fast`).
 
 ### Events (the move ran; something went wrong)

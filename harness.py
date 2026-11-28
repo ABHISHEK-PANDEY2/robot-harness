@@ -25,7 +25,7 @@ class MoveRefused(Exception):
     """The server refused a move. Nothing moved.
 
     e.code     stable reason: invalid_request | workspace | unreachable | joint_limit
-               | too_fast | budget_exhausted
+               | too_fast | budget_exhausted | motion_disabled
     e.details  structured extras (waypoint index, joint, value, limit, ...)
     str(e)     human-readable explanation of what to fix
     """
