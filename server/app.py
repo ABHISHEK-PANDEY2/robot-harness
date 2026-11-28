@@ -71,11 +71,21 @@ class ServerConfig:
 
 
 class UnavailablePerception:
-    """Placeholder until the real top camera is calibrated to the robot frame."""
+    """Real arm without a calibrated top camera or object list."""
 
     def detect(self) -> list[dict]:
-        raise RuntimeError("objects() is not available on the real arm yet: the top camera has not been "
-                           "calibrated to the robot frame. Use the camera images from observe().")
+        raise RuntimeError("objects() is not available: the operator has not set up config/top_camera.json "
+                           "and config/objects.json. Use the camera images from observe().")
+
+
+def real_perception(robot: RealRobot):
+    """Colour detection in the top camera, if it is calibrated and objects are configured."""
+    from server.color_perception import CAMERA_FILE, OBJECTS_FILE, CameraCalib, ColorPerception, ObjectSpec, RobotMask
+    if not (CAMERA_FILE.exists() and OBJECTS_FILE.exists()):
+        return UnavailablePerception()
+    calib = CameraCalib.load()
+    joints = lambda: np.array([*robot.q_arm(), robot.gripper_angle()])
+    return ColorPerception(lambda: robot.images()["top"], calib, ObjectSpec.load_all(), RobotMask(calib, joints))
 
 
 class RobotServer:
@@ -87,7 +97,7 @@ class RobotServer:
             base = SimSegmentationPerception(robot.scene)
             self.perception = NoisyPerception(base) if config.perception_noise else base
         else:
-            self.perception = UnavailablePerception()
+            self.perception = real_perception(robot)
         self.logger = RunLogger(ROOT / "runs")
         dataset = "so101_sim_cube_in_box" if is_sim else "so101_real_cube_in_box"
         self.recorder = EpisodeRecorder(ROOT / "datasets" / dataset) if config.record else None
@@ -340,6 +350,8 @@ def main() -> None:
     parser.add_argument("--robot-id", default="my_follower", help="real arm: LeRobot calibration id")
     parser.add_argument("--task", default="put the cube in the box", help="real arm: task text")
     parser.add_argument("--allow-motion", action="store_true", help="real arm: enable torque and motion")
+    parser.add_argument("--top-cam", type=int, default=1, help="real arm: OpenCV index of the top camera")
+    parser.add_argument("--wrist-cam", type=int, default=0, help="real arm: OpenCV index of the wrist camera")
     parser.add_argument("--max-joint-speed", type=float, default=None,
                         help=f"rad/s (default {MAX_JOINT_SPEED} sim, {REAL_MAX_JOINT_SPEED} real)")
     args = parser.parse_args()
@@ -347,7 +359,8 @@ def main() -> None:
     if args.robot == "real":
         if not args.serial_port:
             parser.error("--robot real needs --serial-port (see `lerobot-find-port`)")
-        hw = RealRobot(args.serial_port, robot_id=args.robot_id, task=args.task, allow_motion=args.allow_motion)
+        hw = RealRobot(args.serial_port, robot_id=args.robot_id, task=args.task, allow_motion=args.allow_motion,
+                       cameras={"top": args.top_cam, "wrist": args.wrist_cam})
         if not hw.map.verified:
             print("WARNING: config/real_joint_map.json is not verified; check it with scripts/real_check.py",
                   flush=True)
