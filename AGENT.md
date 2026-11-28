@@ -79,6 +79,9 @@ refused with `budget_exhausted`. Plan to finish with margin.
   - pitch 45–60: works from the table up to about 0.15–0.20 m high, out to about 0.35 m.
   - To travel high, use a smaller pitch. Switch to steep pitches only near the table.
 - Workspace bounds: x [-0.05, 0.45], y [-0.35, 0.35], z [0.005, 0.40].
+- The reported `tcp.pitch` can read a little above 90 if the tool got pushed past
+  vertical (tipped back toward the base), e.g. after a `blocked` move. Moves from
+  there work normally; requested pitches stay within [-90, 90].
 
 ## The gripper (read this before grasping)
 - **The TCP is about 20 mm in front of the fixed fingertip**, roughly where the centre

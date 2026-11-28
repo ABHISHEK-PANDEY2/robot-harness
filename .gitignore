@@ -10,3 +10,4 @@ MUJOCO_LOG.TXT
 runs/
 datasets/
 renders/
+agent_sessions/

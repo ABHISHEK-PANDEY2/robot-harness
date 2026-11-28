@@ -23,8 +23,13 @@ import numpy as np
 from server.scene import ARM_JOINTS, TCP_SITE
 
 SOLVE_JOINTS = ARM_JOINTS[:4]   # pan, lift, elbow, wrist_flex
-POS_TOL = 0.002                 # metres
+POS_TOL = 0.002                 # metres: worst error still accepted as "reached"
 PITCH_TOL = np.deg2rad(1.5)     # radians
+# Iterate to a much tighter error. Stopping at the loose tolerance would leave the
+# joints frozen for a few samples and then jump: a staircase that the speed check
+# rejects no matter how long the move takes.
+CONVERGE_POS = 1e-4             # metres
+CONVERGE_PITCH = np.deg2rad(0.05)
 MAX_ITERS = 150
 DAMPING = 1e-3
 
@@ -51,7 +56,12 @@ class IK:
         self._set(q5)
         pos = self.data.site_xpos[self.site].copy()
         axis = self.data.site_xmat[self.site].reshape(3, 3)[:, 0]  # tool axis = site x
-        pitch = float(np.arcsin(np.clip(-axis[2], -1, 1)))
+        # Signed pitch in the arm's vertical plane (same heading the solver uses).
+        # Past vertical (tool tipped back toward the base) reads > 90 deg; arcsin
+        # alone would fold that back below 90 and make the planner's first step jump.
+        d = pos[:2] - self.pan_origin
+        heading = np.array([np.cos(np.arctan2(d[1], d[0])), np.sin(np.arctan2(d[1], d[0]))])
+        pitch = float(np.arctan2(-axis[2], axis[:2] @ heading))
         return pos, pitch, float(q5[4])
 
     def _set(self, q5: np.ndarray) -> None:
@@ -96,11 +106,14 @@ class IK:
             n = np.array([-np.sin(yaw), np.cos(yaw), 0.0])  # rotating about n changes pitch
 
             err = np.concatenate([target - p, [n @ np.cross(axis, target_axis)]])
-            if np.linalg.norm(err[:3]) < POS_TOL and abs(err[3]) < PITCH_TOL:
+            if np.linalg.norm(err[:3]) < CONVERGE_POS and abs(err[3]) < CONVERGE_PITCH:
                 return q
 
             mujoco.mj_jacSite(self.model, self.data, jacp, jacr, self.site)
             J = np.vstack([jacp[:, self.dofadr], n @ jacr[:, self.dofadr]])
             dq = J.T @ np.linalg.solve(J @ J.T + DAMPING * np.eye(4), err)
             q[:4] = np.clip(q[:4] + np.clip(dq, -0.2, 0.2), self.lo[:4], self.hi[:4])
+        # Not fully converged (e.g. pinned at a joint limit): accept if close enough.
+        if np.linalg.norm(err[:3]) < POS_TOL and abs(err[3]) < PITCH_TOL:
+            return q
         return None
