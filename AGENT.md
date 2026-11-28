@@ -12,11 +12,14 @@ There are no `pick()` or `place()` helpers. You write the grasp logic yourself
 from the primitives below.
 
 ## Rules
-1. **Look at the camera images after every move.** `move()` and `observe()`
-   return image file paths (`result["images"]["top"]`, `["wrist"]`). Open them
-   and check what actually happened. Don't assume a grasp worked.
+1. **Look after every move.** `move()` and `observe()` return image file paths
+   (`result["images"]["top"]`, `["wrist"]`). Open them and check what actually
+   happened. Don't assume a grasp worked. (If the server runs in text-feedback
+   mode, `move()` returns `result["summary"]` instead; read it, and call
+   `observe()` when you need to see.)
 2. Use only `harness.py`. Never import MuJoCo or read simulator state.
-3. If a move is refused, nothing moved. Read the reason and fix the request.
+3. If a move is refused, nothing moved. Read `e.code` and the message and fix the request.
+4. Watch `result["events"]` and `result["budget"]`. Every call costs one step.
 
 ## Frame and units
 - Origin: centre of the robot base, on the table surface. The table top is z = 0.
@@ -30,8 +33,8 @@ from the primitives below.
 | call | returns |
 |---|---|
 | `observe()` | `images` {top, wrist} (PNG paths), `joints_deg`, `tcp` {pos, pitch, roll}, `gripper` {opening, commanded}, `sim_time` |
-| `objects()` | list of `{id, name, centroid [x,y,z], size [dx,dy,dz], yaw_deg, top_z, pixel_center, pixels}` seen by the top camera. Objects hidden by the arm are missing. |
-| `move(waypoints)` | runs the whole trajectory and returns state + images, or raises `MoveRefused(reason)` |
+| `objects()` | list of `{id, name, centroid [x,y,z], size [dx,dy,dz], yaw_deg, top_z, pixel_center, pixels}` seen by the top camera. Objects hidden by the arm are missing. **Noisy** like a real detector: ~3 mm position error, ~2 mm size error, ~2° yaw error, and about 1 call in 20 misses an object. Call again if something is missing or looks off. |
+| `move(waypoints)` | runs the whole trajectory and returns state + `code`, `events`, images (or `summary`), or raises `MoveRefused` |
 | `reset(seed)` | new episode: arm to home, objects placed at random |
 
 A **waypoint** is where the tool should be at the end of a segment:
@@ -48,6 +51,24 @@ The server moves the TCP in a **straight line** from the current pose through ea
 waypoint, interpolating pitch, roll and gripper linearly. Before anything moves,
 it checks every point along the path for workspace bounds, reachability, joint
 limits and joint speed (max 2 rad/s).
+
+### Refusals (`MoveRefused`; nothing moved)
+`e.code` is one of `invalid_request`, `workspace`, `unreachable`, `joint_limit`,
+`too_fast`, `budget_exhausted`. `e.details` has the waypoint index and numbers
+(e.g. `min_duration_s` for `too_fast`).
+
+### Events (the move ran; something went wrong)
+Detected only from servo positions, as on the real arm:
+- `blocked`: an arm joint ended more than 5° from its target (hit something).
+- `grasp_missed`: the gripper closed during this move and nothing is between the fingers.
+- `grasp_lost`: you were holding something at the start of the move and the fingers are now empty.
+
+`result["code"]` is `"ok"` or the first event. No event does not prove success: still look.
+
+### Budget
+Every response carries `budget`: `steps_left` (API calls), `sim_time_left_s`
+(seconds of arm motion) and `wall_time_left_s`. When any runs out, moves are
+refused with `budget_exhausted`. Plan to finish with margin.
 
 ## The arm's limits (important)
 - **5 joints plus the gripper.** You choose position, pitch and roll. The heading of

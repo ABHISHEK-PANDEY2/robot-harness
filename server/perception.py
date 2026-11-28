@@ -96,3 +96,40 @@ class SimSegmentationPerception(Perception):
                 "pixels": int(len(u)),
             })
         return objects
+
+
+class NoisyPerception(Perception):
+    """Wraps another Perception and corrupts its output like a real detector would.
+
+    Per call and per object: Gaussian position error, size and height error,
+    yaw error, and an occasional missed detection. The random stream is seeded
+    from the episode seed (see reseed), so an episode replays exactly.
+    """
+
+    def __init__(self, base: Perception, pos_sigma: float = 0.003, size_sigma: float = 0.002,
+                 yaw_sigma_deg: float = 2.0, miss_prob: float = 0.05):
+        self.base = base
+        self.pos_sigma, self.size_sigma = pos_sigma, size_sigma
+        self.yaw_sigma_deg, self.miss_prob = yaw_sigma_deg, miss_prob
+        self.rng = np.random.default_rng(0)
+
+    def reseed(self, seed: int) -> None:
+        self.rng = np.random.default_rng([seed, 1234])  # separate stream from scene sampling
+
+    def detect(self) -> list[dict]:
+        out = []
+        for obj in self.base.detect():
+            if self.rng.random() < self.miss_prob:
+                continue  # missed detection
+            o = dict(obj)
+            dx, dy = self.rng.normal(0, self.pos_sigma, 2)
+            dz = self.rng.normal(0, self.size_sigma)
+            o["top_z"] = round(obj["top_z"] + dz, 4)
+            o["centroid"] = [round(obj["centroid"][0] + dx, 4), round(obj["centroid"][1] + dy, 4),
+                             round(o["top_z"] / 2, 4)]
+            sx, sy = np.maximum(np.array(obj["size"][:2]) + self.rng.normal(0, self.size_sigma, 2), 0.001)
+            o["size"] = [round(float(sx), 4), round(float(sy), 4), o["top_z"]]
+            o["yaw_deg"] = round(float((obj["yaw_deg"] + self.rng.normal(0, self.yaw_sigma_deg)) % 90), 1)
+            o["id"] = len(out)
+            out.append(o)
+        return out

@@ -11,8 +11,15 @@ HOLD_Z = 0.065        # carry height: highest reachable with a straight-down too
 GRASP_Z = 0.016       # TCP height for grasping a ~3 cm cube near mid-height
 
 
-def find(suffix):
-    return next(o for o in objects() if o["name"].endswith(suffix))
+def find(suffix, looks=3):
+    """objects() is noisy (a few mm, sometimes misses): average a few detections."""
+    hits = [o for _ in range(looks) for o in objects() if o["name"].endswith(suffix)]
+    if not hits:
+        raise SystemExit(f"STOP: no object ending in {suffix!r} detected in {looks} looks")
+    best = dict(hits[0])
+    for k in ("centroid", "size"):
+        best[k] = [sum(h[k][i] for h in hits) / len(hits) for i in range(3)]
+    return best
 
 
 def heading_deg(x, y):

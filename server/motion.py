@@ -43,7 +43,24 @@ GRIPPER_OPEN = 1.5                     # rad
 
 
 class Refused(Exception):
-    """A move that failed validation. The message tells the agent what to fix."""
+    """A move that failed validation. Nothing moved.
+
+    code:    one of REFUSAL_CODES, stable for programs to branch on
+    message: human-readable explanation of what to fix
+    details: structured extras (waypoint index, joint, value, limit, ...)
+    """
+
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        assert code in REFUSAL_CODES, code
+        self.code, self.message, self.details = code, message, details
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "message": self.message, **self.details}
+
+
+REFUSAL_CODES = {"invalid_request", "workspace", "unreachable", "joint_limit", "too_fast",
+                 "budget_exhausted"}
 
 
 @dataclass
@@ -59,7 +76,7 @@ def gripper_target(value) -> float:
     elif value == "closed":
         value = 0.0
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
-        raise Refused(f"gripper must be 'open', 'closed' or a number in [0, 1], got {value!r}")
+        raise Refused("invalid_request", f"gripper must be 'open', 'closed' or a number in [0, 1], got {value!r}")
     return GRIPPER_CLOSED + float(value) * (GRIPPER_OPEN - GRIPPER_CLOSED)
 
 
@@ -70,35 +87,37 @@ def gripper_fraction(angle: float) -> float:
 
 def _parse(i: int, wp):
     where = f"waypoint {i}"
+    bad = lambda msg: Refused("invalid_request", f"{where}: {msg}", waypoint=i)
     if not isinstance(wp, dict):
-        raise Refused(f"{where}: must be a dict")
+        raise bad("must be a dict")
     unknown = set(wp) - {"pos", "pitch", "roll", "gripper", "duration"}
     if unknown:
-        raise Refused(f"{where}: unknown keys {sorted(unknown)}")
+        raise bad(f"unknown keys {sorted(unknown)}")
     try:
         pos = np.array(wp["pos"], dtype=float)
         pitch = float(wp["pitch"])
         roll = float(wp.get("roll", 0.0))
         duration = float(wp["duration"])
     except (KeyError, TypeError, ValueError) as e:
-        raise Refused(f"{where}: needs pos [x,y,z], pitch (deg), duration (s); "
-                      f"optional roll (deg), gripper. Problem: {e!r}")
+        raise bad(f"needs pos [x,y,z], pitch (deg), duration (s); optional roll (deg), gripper. "
+                  f"Problem: {e!r}")
     if pos.shape != (3,) or not np.all(np.isfinite(pos)):
-        raise Refused(f"{where}: pos must be 3 finite numbers")
+        raise bad("pos must be 3 finite numbers")
     if not 0.0 < duration <= MAX_DURATION:
-        raise Refused(f"{where}: duration must be in (0, {MAX_DURATION}] s, got {duration}")
+        raise bad(f"duration must be in (0, {MAX_DURATION}] s, got {duration}")
     if not -90.0 <= pitch <= 90.0:
-        raise Refused(f"{where}: pitch must be in [-90, 90] deg, got {pitch}")
+        raise bad(f"pitch must be in [-90, 90] deg, got {pitch}")
     for k, (axis, (lo, hi)) in enumerate(WORKSPACE.items()):
         if not lo <= pos[k] <= hi:
-            raise Refused(f"{where}: {axis}={pos[k]:.3f} m is outside the workspace [{lo}, {hi}]")
+            raise Refused("workspace", f"{where}: {axis}={pos[k]:.3f} m is outside the workspace [{lo}, {hi}]",
+                          waypoint=i, axis=axis, value=round(float(pos[k]), 4), limit=[lo, hi])
     return pos, np.deg2rad(pitch), np.deg2rad(roll), wp.get("gripper"), duration
 
 
 def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list) -> Trajectory:
     """Validate and sample the full trajectory. Raises Refused on any problem."""
     if not isinstance(waypoints, list) or not 1 <= len(waypoints) <= MAX_WAYPOINTS:
-        raise Refused(f"waypoints must be a list of 1..{MAX_WAYPOINTS} dicts")
+        raise Refused("invalid_request", f"waypoints must be a list of 1..{MAX_WAYPOINTS} dicts")
 
     lo = ik.lo + JOINT_MARGIN
     hi = ik.hi - JOINT_MARGIN
@@ -125,21 +144,29 @@ def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list) -> Traj
                 if np.rad2deg(pitch) > 75:
                     hint = (" Steep pitches only reach low heights (TCP z < ~0.07 m when pointing"
                             " straight down); use a smaller pitch (45-60) for higher points.")
-                raise Refused(f"unreachable at {at}.{hint}")
+                raise Refused("unreachable", f"unreachable at {at}.{hint}", waypoint=i,
+                              fraction=round(s, 2), pos=np.round(pos, 4).tolist(),
+                              pitch=round(float(np.rad2deg(pitch)), 1))
 
             bad = np.where((q < lo) | (q > hi))[0]
             if bad.size:
                 j = bad[0]
-                raise Refused(f"joint limit at {at}: {ARM_JOINTS[j]}={np.rad2deg(q[j]):.0f} deg, "
-                              f"allowed [{np.rad2deg(lo[j]):.0f}, {np.rad2deg(hi[j]):.0f}]")
+                raise Refused("joint_limit", f"joint limit at {at}: {ARM_JOINTS[j]}={np.rad2deg(q[j]):.0f} deg, "
+                              f"allowed [{np.rad2deg(lo[j]):.0f}, {np.rad2deg(hi[j]):.0f}]",
+                              waypoint=i, fraction=round(s, 2), joint=ARM_JOINTS[j],
+                              value=round(float(np.rad2deg(q[j])), 1),
+                              limit=[round(float(np.rad2deg(lo[j])), 1), round(float(np.rad2deg(hi[j])), 1)])
 
             speed = np.abs(q - q_prev) / CONTROL_DT
             if speed.max() > MAX_JOINT_SPEED:
                 j = int(speed.argmax())
                 need = duration * speed.max() / MAX_JOINT_SPEED
-                raise Refused(f"too fast at {at}: {ARM_JOINTS[j]} would move at {speed.max():.1f} rad/s "
+                raise Refused("too_fast", f"too fast at {at}: {ARM_JOINTS[j]} would move at {speed.max():.1f} rad/s "
                               f"(limit {MAX_JOINT_SPEED}). Use duration >= {need:.1f} s for waypoint {i}, "
-                              f"or add an intermediate waypoint.")
+                              f"or add an intermediate waypoint.",
+                              waypoint=i, fraction=round(s, 2), joint=ARM_JOINTS[j],
+                              value=round(float(speed.max()), 2), limit=MAX_JOINT_SPEED,
+                              min_duration_s=round(float(need), 1))
 
             arm.append(q)
             grip.append(g_prev + s * (g1 - g_prev))
