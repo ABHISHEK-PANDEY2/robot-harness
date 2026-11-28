@@ -1,0 +1,82 @@
+# AGENT.md: controlling the SO-101 arm
+
+You control a real-robot-style arm (currently simulated) by writing short Python
+scripts against `harness.py`. The robot server keeps running between scripts,
+so the arm stays where you left it.
+
+```python
+from harness import observe, objects, move, reset, MoveRefused
+```
+
+There are no `pick()` or `place()` helpers. You write the grasp logic yourself
+from the primitives below.
+
+## Rules
+1. **Look at the camera images after every move.** `move()` and `observe()`
+   return image file paths (`result["images"]["top"]`, `["wrist"]`). Open them
+   and check what actually happened. Don't assume a grasp worked.
+2. Use only `harness.py`. Never import MuJoCo or read simulator state.
+3. If a move is refused, nothing moved. Read the reason and fix the request.
+
+## Frame and units
+- Origin: centre of the robot base, on the table surface. The table top is z = 0.
+- +x points straight ahead of the robot, +y to the robot's left, +z up.
+- Positions in **metres**. Angles in the API in **degrees**.
+- Top camera image: robot base at the bottom, +x toward the top of the image,
+  +y toward the **left** of the image.
+
+## API
+
+| call | returns |
+|---|---|
+| `observe()` | `images` {top, wrist} (PNG paths), `joints_deg`, `tcp` {pos, pitch, roll}, `gripper` {opening, commanded}, `sim_time` |
+| `objects()` | list of `{id, name, centroid [x,y,z], size [dx,dy,dz], yaw_deg, top_z, pixel_center, pixels}` seen by the top camera. Objects hidden by the arm are missing. |
+| `move(waypoints)` | runs the whole trajectory and returns state + images, or raises `MoveRefused(reason)` |
+| `reset(seed)` | new episode: arm to home, objects placed at random |
+
+A **waypoint** is where the tool should be at the end of a segment:
+
+```python
+{"pos": [x, y, z],      # TCP position, metres
+ "pitch": 90,           # tool axis angle below horizontal, deg (90 = straight down, 0 = straight out)
+ "roll": 0,             # wrist roll, deg (range about -155..+160)
+ "gripper": "open",     # "open" | "closed" | 0..1 (fraction open), optional (keeps current)
+ "duration": 1.5}       # seconds for this segment
+```
+
+The server moves the TCP in a **straight line** from the current pose through each
+waypoint, interpolating pitch, roll and gripper linearly. Before anything moves,
+it checks every point along the path for workspace bounds, reachability, joint
+limits and joint speed (max 2 rad/s).
+
+## The arm's limits (important)
+- **5 joints plus the gripper.** You choose position, pitch and roll. The heading of
+  the tool always points away from the base (it follows the base rotation).
+- **Reach depends on pitch:**
+  - pitch 90 (straight down): TCP z only up to about **0.07 m**, at a horizontal
+    distance of about 0.06–0.27 m from the base.
+  - pitch 45–60: works from the table up to about 0.15–0.20 m high, out to about 0.35 m.
+  - To travel high, use a smaller pitch. Switch to steep pitches only near the table.
+- Workspace bounds: x [-0.05, 0.45], y [-0.35, 0.35], z [0.005, 0.40].
+
+## The gripper (read this before grasping)
+- **The TCP is the tip of the fixed finger**, not the centre between the fingers.
+  The fingertips reach about 5 mm below the TCP.
+- The **moving finger** swings toward the fixed one. Fully open, its tip is about
+  85 mm away and raised. Closed on nothing, the gap is about 8 mm.
+- Pointing straight down at roll 0, the moving finger is on the side **away from the
+  base** (along the tool's heading). Positive roll rotates it counter-clockwise
+  seen from above: roll +90 puts it 90° left of the heading.
+- So when the gripper closes on an object of width w, the object's centre ends up
+  about w/2 from the TCP, toward the moving finger. Plan the TCP position for that.
+- `gripper.opening` (measured) vs `gripper.commanded`: if you commanded closed and the
+  opening stays well above about 0.0–0.05, something is between the fingers. Holding a
+  3 cm cube reads about 0.2. **Check it after the lift and again after the carry,
+  before you release.** A reading of 0.0 means the object is gone, so stop and look.
+- Carry height: pointing straight down, z ≈ 0.065 is about the highest you can go.
+  That still clears a 4 cm box rim with a 3 cm cube.
+
+## Tips
+- Good habit: approach above, descend slowly, close, lift, then check with the cameras.
+- `yaw_deg` from `objects()` is the object's footprint rotation in [0, 90).
+  For a cube, align the closing direction with a face normal.

@@ -1,0 +1,150 @@
+"""Waypoint motion: validate a whole trajectory up front, then execute it.
+
+A move request is a list of waypoints. Each waypoint says where the tool centre
+point (TCP) should be at the END of a segment that takes `duration` seconds:
+
+    {"pos": [x, y, z],      metres, world frame
+     "pitch": 90,           degrees below horizontal (90 = straight down)
+     "roll": 0,             degrees, wrist_roll joint angle
+     "gripper": "open",     "open" | "closed" | 0.0..1.0 (fraction open); optional
+     "duration": 1.5}       seconds, > 0
+
+The planner interpolates in Cartesian space (straight lines, linear pitch/roll)
+from the arm's current pose through every waypoint, solving IK every CONTROL_DT.
+The move is refused - and nothing moves - if ANY sample fails a check:
+    1. well-formed request
+    2. target inside the workspace box
+    3. IK finds a solution (reachable with that pitch)
+    4. joint limits respected with a safety margin
+    5. joint speeds below MAX_JOINT_SPEED
+Safety lives here, in the server, never in agent code.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from server.ik import IK
+from server.scene import ARM_JOINTS
+
+CONTROL_DT = 0.02                      # s, trajectory sample period (50 Hz)
+MAX_JOINT_SPEED = 2.0                  # rad/s, conservative vs. STS3215 (~5 rad/s no-load)
+JOINT_MARGIN = np.deg2rad(2.0)         # stay this far inside the hard limits
+MAX_WAYPOINTS = 20
+MAX_DURATION = 10.0                    # s per waypoint
+
+# Workspace bounds for the TCP (metres). z_min keeps fingertips just above the table.
+WORKSPACE = {"x": (-0.05, 0.45), "y": (-0.35, 0.35), "z": (0.005, 0.40)}
+
+GRIPPER_CLOSED = -0.17                 # rad: commanding past contact makes it squeeze
+GRIPPER_OPEN = 1.5                     # rad
+
+
+class Refused(Exception):
+    """A move that failed validation. The message tells the agent what to fix."""
+
+
+@dataclass
+class Trajectory:
+    arm: np.ndarray        # (T, 5) joint targets
+    gripper: np.ndarray    # (T,) gripper joint targets
+
+
+def gripper_target(value) -> float:
+    """Map 'open' / 'closed' / fraction-open to a gripper joint angle."""
+    if value == "open":
+        value = 1.0
+    elif value == "closed":
+        value = 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+        raise Refused(f"gripper must be 'open', 'closed' or a number in [0, 1], got {value!r}")
+    return GRIPPER_CLOSED + float(value) * (GRIPPER_OPEN - GRIPPER_CLOSED)
+
+
+def gripper_fraction(angle: float) -> float:
+    """Inverse of gripper_target: joint angle -> fraction open (0 closed, 1 open)."""
+    return float(np.clip((angle - GRIPPER_CLOSED) / (GRIPPER_OPEN - GRIPPER_CLOSED), 0, 1))
+
+
+def _parse(i: int, wp):
+    where = f"waypoint {i}"
+    if not isinstance(wp, dict):
+        raise Refused(f"{where}: must be a dict")
+    unknown = set(wp) - {"pos", "pitch", "roll", "gripper", "duration"}
+    if unknown:
+        raise Refused(f"{where}: unknown keys {sorted(unknown)}")
+    try:
+        pos = np.array(wp["pos"], dtype=float)
+        pitch = float(wp["pitch"])
+        roll = float(wp.get("roll", 0.0))
+        duration = float(wp["duration"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise Refused(f"{where}: needs pos [x,y,z], pitch (deg), duration (s); "
+                      f"optional roll (deg), gripper. Problem: {e!r}")
+    if pos.shape != (3,) or not np.all(np.isfinite(pos)):
+        raise Refused(f"{where}: pos must be 3 finite numbers")
+    if not 0.0 < duration <= MAX_DURATION:
+        raise Refused(f"{where}: duration must be in (0, {MAX_DURATION}] s, got {duration}")
+    if not -90.0 <= pitch <= 90.0:
+        raise Refused(f"{where}: pitch must be in [-90, 90] deg, got {pitch}")
+    for k, (axis, (lo, hi)) in enumerate(WORKSPACE.items()):
+        if not lo <= pos[k] <= hi:
+            raise Refused(f"{where}: {axis}={pos[k]:.3f} m is outside the workspace [{lo}, {hi}]")
+    return pos, np.deg2rad(pitch), np.deg2rad(roll), wp.get("gripper"), duration
+
+
+def plan(ik: IK, q_now: np.ndarray, gripper_now: float, waypoints: list) -> Trajectory:
+    """Validate and sample the full trajectory. Raises Refused on any problem."""
+    if not isinstance(waypoints, list) or not 1 <= len(waypoints) <= MAX_WAYPOINTS:
+        raise Refused(f"waypoints must be a list of 1..{MAX_WAYPOINTS} dicts")
+
+    lo = ik.lo + JOINT_MARGIN
+    hi = ik.hi - JOINT_MARGIN
+    pos0, pitch0, roll0 = ik.forward(q_now)
+    q_prev, g_prev = q_now.copy(), gripper_now
+    arm, grip = [], []
+
+    for i, wp in enumerate(waypoints):
+        pos1, pitch1, roll1, g_cmd, duration = _parse(i, wp)
+        g1 = g_prev if g_cmd is None else gripper_target(g_cmd)
+        n = max(1, int(round(duration / CONTROL_DT)))
+
+        for k in range(1, n + 1):
+            s = k / n
+            pos = (1 - s) * pos0 + s * pos1
+            pitch = (1 - s) * pitch0 + s * pitch1
+            roll = (1 - s) * roll0 + s * roll1
+            at = (f"waypoint {i} ({100 * s:.0f}% of the way, pos={np.round(pos, 3).tolist()}, "
+                  f"pitch={np.rad2deg(pitch):.0f} deg)")
+
+            q = ik.solve(pos, pitch, roll, seed=q_prev)
+            if q is None:
+                hint = ""
+                if np.rad2deg(pitch) > 75:
+                    hint = (" Steep pitches only reach low heights (TCP z < ~0.07 m when pointing"
+                            " straight down); use a smaller pitch (45-60) for higher points.")
+                raise Refused(f"unreachable at {at}.{hint}")
+
+            bad = np.where((q < lo) | (q > hi))[0]
+            if bad.size:
+                j = bad[0]
+                raise Refused(f"joint limit at {at}: {ARM_JOINTS[j]}={np.rad2deg(q[j]):.0f} deg, "
+                              f"allowed [{np.rad2deg(lo[j]):.0f}, {np.rad2deg(hi[j]):.0f}]")
+
+            speed = np.abs(q - q_prev) / CONTROL_DT
+            if speed.max() > MAX_JOINT_SPEED:
+                j = int(speed.argmax())
+                need = duration * speed.max() / MAX_JOINT_SPEED
+                raise Refused(f"too fast at {at}: {ARM_JOINTS[j]} would move at {speed.max():.1f} rad/s "
+                              f"(limit {MAX_JOINT_SPEED}). Use duration >= {need:.1f} s for waypoint {i}, "
+                              f"or add an intermediate waypoint.")
+
+            arm.append(q)
+            grip.append(g_prev + s * (g1 - g_prev))
+            q_prev = q
+
+        pos0, pitch0, roll0, g_prev = pos1, pitch1, roll1, g1
+
+    return Trajectory(np.array(arm), np.array(grip))

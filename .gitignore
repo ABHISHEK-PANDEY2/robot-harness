@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+
+# MuJoCo
+MUJOCO_LOG.TXT
+
+# Generated data: episode logs, LeRobot datasets, debug renders.
+# (Datasets get published to the Hugging Face Hub, not git.)
+runs/
+datasets/
+renders/
