@@ -120,7 +120,7 @@ class RobotServer:
                     "roll": round(float(np.rad2deg(roll)), 1)},
             "gripper": {"opening": round(gripper_fraction(grip), 3),           # measured, 0..1
                         "commanded": round(gripper_fraction(self.gripper_cmd), 3)},
-            "sim_time": round(self.robot.time, 3),  # robot clock: sim time, or s since connect (real)
+            "sim_time": round(self.robot.time, 3),  # robot clock: seconds of motion (sim or real)
         }
 
     def _frames(self) -> dict[str, str]:
@@ -259,6 +259,10 @@ class RobotServer:
             self._end_episode()  # close out the previous episode (kept even if it failed)
         params = self.robot.reset(seed)
         self.ik = IK(self.robot.model)  # the sim model is rebuilt on every reset
+        limits = self.robot.joint_limits()
+        if limits is not None:  # real arm: its calibrated ranges can be tighter than the model's
+            self.ik.lo = np.maximum(self.ik.lo, limits[0])
+            self.ik.hi = np.minimum(self.ik.hi, limits[1])
         # One 30 Hz schedule per episode on the robot clock. In sim, time only advances
         # inside move(), so pauses between moves never show up as gaps or short frames.
         self.next_frame_time = self.robot.time

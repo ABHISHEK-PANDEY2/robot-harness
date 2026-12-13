@@ -58,7 +58,8 @@ class Robot(ABC):
     @property
     @abstractmethod
     def time(self) -> float:
-        """Robot clock in seconds: sim time, or wall time since connect on the real arm."""
+        """Robot clock in seconds. Advances only while advance() runs (motion time), on both
+        robots, so pauses between moves never count against the motion budget."""
 
     @abstractmethod
     def images(self) -> dict[str, np.ndarray]:
@@ -75,6 +76,10 @@ class Robot(ABC):
     @abstractmethod
     def lerobot_action(self) -> np.ndarray:
         """Commanded joints in LeRobot SO-101 units."""
+
+    def joint_limits(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Extra arm-joint limits (model radians) beyond the model's own, or None."""
+        return None
 
     def check_success(self) -> dict:
         """Privileged ground truth. EVAL ONLY. The real arm has none: label by hand."""
@@ -234,12 +239,19 @@ class RealEpisode:
 class RealRobot(Robot):
     """A physical SO-101 follower arm via LeRobot.
 
-    Read-only (torque off) unless allow_motion=True. Every joint target is also
-    clamped by LeRobot's max_relative_target, a per-tick step limit applied right
-    before the servo write, independent of the planner's own speed check.
+    Read-only (torque off) unless allow_motion=True. Two limits sit below the
+    planner's own speed check:
+      * the goal sent to the servos moves at most MAX_STEP_DEG per control tick
+        from the previous goal, even if the planner were wrong;
+      * LeRobot's max_relative_target keeps every goal within MAX_DEVIATION_DEG of
+        the *measured* position, which bounds how hard a servo pushes when blocked.
+    The second one must not be tiny: the servos' P gain needs a few degrees of
+    error to hold the stretched-out arm against gravity, and a goal clamped to
+    3 deg from where gravity has already pulled the joint never lifts it back.
     """
 
-    MAX_STEP_DEG = 3.0  # per control tick (50 Hz): at most 150 deg/s even if the planner were wrong
+    MAX_STEP_DEG = 3.0        # per control tick (50 Hz): at most 150 deg/s
+    MAX_DEVIATION_DEG = 10.0  # goal vs measured position, per joint
 
     def __init__(self, port: str, robot_id: str = "my_follower", task: str = "put the cube in the box",
                  allow_motion: bool = False, cameras: dict[str, int] | None = None,
@@ -258,22 +270,30 @@ class RealRobot(Robot):
         self.arm = arm if arm is not None else self._connect(port, robot_id, cameras)
         if not allow_motion:
             self.arm.bus.disable_torque()  # read-only: the arm can be moved by hand
-        self.t0 = time.perf_counter()
+        self.clock = 0.0  # seconds of control-loop time, like sim time
         self._read()
         self.target = self._measured_lerobot()  # hold where it is
+        self.sent = dict(self.target)           # goal last written to the servos
 
     @staticmethod
     def _connect(port: str, robot_id: str, cameras: dict[str, int]):
         from lerobot.cameras.opencv import OpenCVCameraConfig
         from lerobot.robots.so_follower import SO101FollowerConfig, SOFollower
 
+        # warmup_s: USB cameras can take a few seconds to deliver the first frame,
+        # especially right after another process released them.
         cam_cfg = {name: OpenCVCameraConfig(index_or_path=idx, fps=30, width=IMAGE_W, height=IMAGE_H,
-                                            fourcc="MJPG")
+                                            fourcc="MJPG", warmup_s=4)
                    for name, idx in cameras.items()}
         cfg = SO101FollowerConfig(port=port, id=robot_id, cameras=cam_cfg, use_degrees=True,
-                                  max_relative_target=RealRobot.MAX_STEP_DEG)
+                                  max_relative_target=RealRobot.MAX_DEVIATION_DEG)
         arm = SOFollower(cfg)
-        arm.connect(calibrate=False)  # never start an interactive calibration from the server
+        try:
+            arm.connect(calibrate=False)  # never start an interactive calibration from the server
+        except Exception:
+            if arm.bus.is_connected:      # e.g. a camera failed after the motor bus was opened:
+                arm.bus.disconnect(disable_torque=True)  # free the serial port, torque off
+            raise
         if not arm.is_calibrated:
             arm.disconnect()
             raise RuntimeError("arm is not calibrated: run `lerobot-calibrate --robot.type=so101_follower "
@@ -310,21 +330,39 @@ class RealRobot(Robot):
     def commanded_gripper(self) -> float:
         return self._grip_to_model(self.target[GRIPPER_JOINT])
 
+    def joint_limits(self) -> tuple[np.ndarray, np.ndarray]:
+        """The calibrated servo ranges, in model radians.
+
+        LeRobot clamps every goal to the range recorded by lerobot-calibrate (0 deg at
+        its middle), so a target outside it is never reached. The planner must know.
+        """
+        lo, hi = [], []
+        for j in ARM_JOINTS:
+            c = self.arm.calibration[j]
+            half = (c.range_max - c.range_min) / 2 * 360 / 4095  # LeRobot DEGREES normalisation
+            ends = [self.map.sign[j] * d + self.map.offset_deg[j] for d in (-half, half)]
+            lo.append(min(ends))
+            hi.append(max(ends))
+        return np.deg2rad(lo), np.deg2rad(hi)
+
     def advance(self, seconds: float, on_tick: TickFn) -> None:
         """Send the current target and read the arm every control tick, in real time."""
         end = time.perf_counter() + seconds
         next_tick = time.perf_counter()
         while next_tick < end:
             if self.allow_motion:
-                self.arm.send_action({f"{m}.pos": v for m, v in self.target.items()})
+                for m, v in self.target.items():  # step the sent goal toward the target
+                    self.sent[m] += float(np.clip(v - self.sent[m], -self.MAX_STEP_DEG, self.MAX_STEP_DEG))
+                self.arm.send_action({f"{m}.pos": v for m, v in self.sent.items()})
             self._read()
             on_tick(self.time)
+            self.clock += self.control_dt
             next_tick += self.control_dt
             time.sleep(max(0.0, next_tick - time.perf_counter()))
 
     @property
     def time(self) -> float:
-        return time.perf_counter() - self.t0
+        return self.clock
 
     def images(self) -> dict[str, np.ndarray]:
         if time.perf_counter() - self.obs_time > self.control_dt:
@@ -335,6 +373,7 @@ class RealRobot(Robot):
         # Nothing to randomise and no automatic motion: a human sets up the scene.
         self._read()
         self.target = self._measured_lerobot()
+        self.sent = dict(self.target)
         return RealEpisode(seed=seed, task=self.task)
 
     def lerobot_state(self) -> np.ndarray:
